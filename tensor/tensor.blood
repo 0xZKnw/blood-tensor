@@ -33,6 +33,8 @@ priv enum MapOp {
 }
 
 priv const U64_MAX: u64 = 18446744073709551615u64
+// Bytes per Vec<f32> element must stay addressable: max elements = isize::MAX / 4.
+priv const MAX_F32_ELEMS: u64 = 9223372036854775807u64 / 4u64
 
 priv fn checked_numel(shape: [u64]) -> u64 fails { Error } {
     let total = 1u64
@@ -44,6 +46,9 @@ priv fn checked_numel(shape: [u64]) -> u64 fails { Error } {
             fail Error { message: "tensor element count overflows u64" }
         }
         total = total * d
+        if total > MAX_F32_ELEMS {
+            fail Error { message: "tensor byte size overflows addressable range" }
+        }
     }
     total
 }
@@ -471,8 +476,53 @@ pub fn Tensor.matmul(t: Tensor, other: Tensor) -> Tensor fails { Error } {
     if k != k2 {
         fail Error { message: "matmul inner dimensions do not match" }
     }
-    if m > U64_MAX / n {
-        fail Error { message: "matmul output size overflows u64" }
+    if m > MAX_F32_ELEMS / n {
+        fail Error { message: "matmul output byte size overflows addressable range" }
+    }
+    // Inference hot path: m=1 streams the operands through their strides. This
+    // avoids copying either input and avoids transposing a large B matrix.
+    if m == 1u64 {
+        let out: Vec<f32> = Vec.with_capacity(n)
+        let a_stride = t.strides[1]
+        let b_row_stride = other.strides[0]
+        let b_col_stride = other.strides[1]
+        if b_row_stride == 1u64 {
+            // B[p, j] is contiguous in p for each output column j.
+            for j in 0..n {
+                let b_col = other.offset + j * b_col_stride
+                let acc = 0.0f32
+                for p in 0..k {
+                    acc = acc + t.storage[t.offset + p * a_stride] * other.storage[b_col + p * b_row_stride]
+                }
+                out.push(acc)
+            }
+        } else if b_col_stride == 1u64 {
+            // Row-major B: stream each B row once into the output row.
+            for _ in 0..n {
+                out.push(0.0f32)
+            }
+            for p in 0..k {
+                let av = t.storage[t.offset + p * a_stride]
+                let b_row = other.offset + p * b_row_stride
+                for j in 0..n {
+                    out[j] = out[j] + av * other.storage[b_row + j]
+                }
+            }
+        } else {
+            for j in 0..n {
+                let a_idx = t.offset
+                let b_col = other.offset + j * b_col_stride
+                let acc = 0.0f32
+                for p in 0..k {
+                    acc = acc + t.storage[a_idx + p * a_stride] * other.storage[b_col + p * b_row_stride]
+                }
+                out.push(acc)
+            }
+        }
+        let dims: Vec<u64> = []
+        dims.push(1u64)
+        dims.push(n)
+        return contiguous_tensor(move dims, move out)
     }
     let a = t.values()
     let b = other.values()

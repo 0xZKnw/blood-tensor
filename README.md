@@ -13,6 +13,11 @@ Package {
 }
 ```
 
+## Requirements
+
+Blood 0.0.19 is required. The Makefile uses `~/.blood/bin/blood` by default;
+set `BLOOD=/path/to/blood` if the compiler is installed elsewhere.
+
 There are no dependencies, capabilities, FFI or entry point, so the folder can
 be copied or vendored into another workspace unchanged.
 
@@ -25,10 +30,11 @@ make test-dev   # blood test tensor
 make lint       # blood lint
 ```
 
-The release suite has 9 positive tests and 5 negative tests. It covers known
-and generated matrix products, views, broadcasting, rank-0 scalars, softmax
-stability, malformed shapes/strides/offsets, and exhaustive 65,536-pattern
-FP16 and BF16 round trips.
+The release suite has 11 positive tests and 6 negative tests. It covers known
+and generated matrix products (including the `m=1` strided/sliced/broadcast
+path and `k=1` singleton-axis stride edges), views, broadcasting, rank-0 scalars, softmax stability, malformed
+shapes/strides/offsets, addressable byte-size limits with zero-stride layouts,
+and exhaustive 65,536-pattern FP16 and BF16 round trips.
 
 ## Reusing in another workspace
 
@@ -113,12 +119,13 @@ structural validation never depends on element contents.
 
 ### Semantics
 
-- **Shapes and storage.** Dimensions must be positive. A shape's product is
-  checked against `u64` overflow and, for constructors, against the data
-  length. Shape `[]` is a rank-0 scalar holding one element. Strides and
-  offsets are in elements. `from_strided` validates rank equality, offset and
-  stride bounds, and overflow for every reachable index; zero strides repeat
-  an element.
+- **Shapes and storage.** Dimensions must be positive. A shape's element count
+  is checked against `u64` overflow and against the addressable `Vec<f32>`
+  byte limit (`isize::MAX / 4` = 2,305,843,009,213,693,951 elements), and
+  constructors check it against the data length. Shape `[]` is a rank-0 scalar
+  holding one element. Strides and offsets are in elements. `from_strided`
+  validates rank equality, offset and stride bounds, and overflow for every
+  reachable index; zero strides repeat an element.
 - **Views.** `transpose`, `slice`, and `t` return tensors with changed dims,
   strides and offset; `values()` always materializes logical row-major order.
   Expressions are also correct when a view is non-contiguous (including
@@ -132,8 +139,12 @@ structural validation never depends on element contents.
   are read in logical order, so reshaping a transposed or sliced tensor uses
   its logical values and always returns a contiguous tensor.
 - **Matmul.** Strictly 2-D: `[m, k] * [k, n] -> [m, n]`, with FP32
-  accumulation and checked output size. Non-contiguous operands are read in
-  logical order. There is no batched, vector, or transposed-flag variant.
+  accumulation and output byte size checked against the addressable limit
+  before materializing. Non-contiguous operands are read in logical order. For
+  `m=1`, the kernel streams both operands directly through their original
+  storage and strides without `.values()` copies or transposing B; `m>1`
+  materializes operands and transposes B. There is no batched, vector, or
+  transposed-flag variant.
 - **Broadcasting.** `add/sub/mul/div` align shapes from the trailing dimension
   and allow dimensions equal to 1 (or missing leading dimensions) to expand.
   The output is contiguous; incompatible shapes fail with `Error`. Scalar
@@ -157,8 +168,9 @@ structural validation never depends on element contents.
   `values()`/`reshape` materialize; there is no zero-copy aliasing.
 - FP32 is the only compute dtype; FP16/BF16 are conversion helpers only.
   No FP64, integer, or boolean tensors.
-- Matmul is 2-D only and uses a scalar FP32 kernel (B is transposed for
-  contiguous dot products). No blocking, threading, BLAS, or fused ops.
+- Matmul is 2-D only and uses a scalar FP32 kernel (`m=1` streams strided
+  storage directly; `m>1` materializes and transposes B for contiguous dot
+  products). No blocking, threading, BLAS, or fused ops.
 - Every dimension must be positive; empty tensors (`[2, 0]`) and strides with
   negative values are not representable. Slicing never produces empty axes.
 - Broadcasting uses standard trailing-dimension alignment only; there are no
@@ -169,10 +181,12 @@ structural validation never depends on element contents.
   exp, log, pow, comparison, mask, log-softmax, temperature, or reduction.
 - Division by zero follows IEEE 754 (`inf`/`NaN`) rather than returning an
   `Error`. Softmax and other float math likewise propagate NaN/infinity.
-- Element counts and byte indexing are checked for `u64` overflow before
-  allocation, but allocation size is limited by available memory. A broadcast
-  layout with zero strides and huge logical shape is cheap to construct;
-  materializing it can still exhaust memory.
+- Element counts are checked for `u64` overflow and for the addressable
+  `Vec<f32>` byte limit (`isize::MAX / 4` elements) before allocation or
+  materialization; matmul checks its output against that limit before reading
+  operands. Within that limit, allocation size is still limited by available
+  memory. A broadcast layout with zero strides and a large logical shape is
+  cheap to construct; materializing it can still exhaust memory.
 - `shape()` borrows `Tensor` and returns `[u64]`; it cannot outlive its lender.
   `values()` owns a fresh `Vec<f32>`.
 - `Error.message` values are stable descriptive English strings intended for

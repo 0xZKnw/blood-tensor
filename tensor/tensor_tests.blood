@@ -307,6 +307,122 @@ test "matmul matches reference for known and generated matrices" {
     assert prod.values()[0] == 12.0f32
 }
 
+test "matmul m=1 fast path handles strided, sliced and broadcast operands" {
+    let a = tensor.from_f32([1, 3], [1.0f32, 2.0f32, 3.0f32])?
+    let b = tensor.from_f32([3, 4], [
+        10.0f32, 20.0f32, 30.0f32, 40.0f32,
+        50.0f32, 60.0f32, 70.0f32, 80.0f32,
+        90.0f32, 100.0f32, 110.0f32, 120.0f32,
+    ])?
+    let want = [380.0f32, 440.0f32, 500.0f32, 560.0f32]
+    let c = a.matmul(b)?
+    assert shape_is(c, [1, 4])
+    assert c.is_contiguous()
+    assert vec_approx(c.values(), want, 1e-5f32)
+
+    // B is a transposed (non-contiguous) view of a [4, 3] base.
+    let b_base = tensor.from_f32([4, 3], [
+        10.0f32, 50.0f32, 90.0f32,
+        20.0f32, 60.0f32, 100.0f32,
+        30.0f32, 70.0f32, 110.0f32,
+        40.0f32, 80.0f32, 120.0f32,
+    ])?
+    let bt = b_base.t()?
+    assert shape_is(bt, [3, 4])
+    assert !bt.is_contiguous()
+    let ct = a.matmul(bt)?
+    assert shape_is(ct, [1, 4])
+    assert vec_approx(ct.values(), want, 1e-6f32)
+
+    // B is a non-contiguous slice of rows and columns.
+    let b_big = tensor.from_f32([4, 5], [
+        9.0f32, 9.0f32, 9.0f32, 9.0f32, 9.0f32,
+        9.0f32, 10.0f32, 20.0f32, 30.0f32, 40.0f32,
+        9.0f32, 50.0f32, 60.0f32, 70.0f32, 80.0f32,
+        9.0f32, 90.0f32, 100.0f32, 110.0f32, 120.0f32,
+    ])?
+    let bs = b_big.slice(0, 1, 4)?.slice(1, 1, 5)?
+    assert shape_is(bs, [3, 4])
+    assert !bs.is_contiguous()
+    let cs = a.matmul(bs)?
+    assert vec_approx(cs.values(), want, 1e-6f32)
+
+    // A is a strided view with an offset and non-unit stride.
+    let a_strided = tensor.from_strided([1, 3], [0, 2], 1, [
+        0.0f32, 1.0f32, 5.0f32, 2.0f32, 9.0f32, 3.0f32,
+    ])?
+    assert shape_is(a_strided, [1, 3])
+    assert !a_strided.is_contiguous()
+    let ca = a_strided.matmul(b)?
+    assert vec_approx(ca.values(), want, 1e-6f32)
+
+    // A repeats one scalar through a zero stride.
+    let a_broadcast = tensor.from_strided([1, 3], [5, 0], 0, [3.0f32])?
+    let cab = a_broadcast.matmul(b)?
+    assert vec_approx(cab.values(), [450.0f32, 540.0f32, 630.0f32, 720.0f32], 1e-6f32)
+
+    // B repeats rows through a zero row stride.
+    let b_broadcast = tensor.from_strided([3, 4], [0, 1], 0, [
+        10.0f32, 20.0f32, 30.0f32, 40.0f32,
+    ])?
+    let cbb = a.matmul(b_broadcast)?
+    assert vec_approx(cbb.values(), [60.0f32, 120.0f32, 180.0f32, 240.0f32], 1e-6f32)
+
+    // B has arbitrary strides and no unit stride; compare with direct indexing.
+    let raw: Vec<f32> = []
+    for i in 0..64u64 {
+        raw.push(i.to_f32() * 0.5f32)
+    }
+    let b_weird = tensor.from_strided([3, 4], [2, 7], 1, raw.view_of())?
+    assert !b_weird.is_contiguous()
+    let cw = a.matmul(b_weird)?
+    assert shape_is(cw, [1, 4])
+    let expected: Vec<f32> = []
+    for j in 0..4u64 {
+        let acc = 0.0f32
+        for p in 0..3u64 {
+            acc = acc + (1.0f32 + p.to_f32()) * raw[1 + p * 2 + j * 7]
+        }
+        expected.push(acc)
+    }
+    assert vec_approx(cw.values(), expected.view_of(), 1e-5f32)
+
+    // m=1, k=1, n=1 edge case.
+    let a1 = tensor.from_f32([1, 1], [5.0f32])?
+    let b1 = tensor.from_f32([1, 1], [6.0f32])?
+    let c1 = a1.matmul(b1)?
+    assert shape_is(c1, [1, 1])
+    assert c1.values()[0] == 30.0f32
+
+    // The fast path still rejects mismatched inner dimensions.
+    let wrong = tensor.from_f32([2, 3], [0.0f32; 6])?
+    let bad = try {
+        let _ = a.matmul(wrong)?
+        false
+    } catch {
+        tensor.Error { message } => message.contains("inner dimensions")
+    }
+    assert bad
+}
+
+test "regression: m=1 k=1 allows max stride on singleton axes in both fast branches" {
+    // Singleton axes never use their stride for indexing, so from_strided accepts
+    // arbitrary stride values; indexed reads must not step one past the last use.
+    // Branch 1: b_row_stride == 1, B column stride is u64::MAX.
+    let a1 = tensor.from_strided([1, 1], [18446744073709551615u64, 18446744073709551615u64], 1, [99.0f32, 3.0f32])?
+    let b1 = tensor.from_strided([1, 1], [1, 18446744073709551615u64], 1, [99.0f32, 2.0f32])?
+    let c1 = a1.matmul(b1)?
+    assert shape_is(c1, [1, 1])
+    assert c1.values()[0] == 6.0f32
+
+    // Branch 2: b_col_stride == 1 and both singleton strides are u64::MAX.
+    let a2 = tensor.from_strided([1, 1], [18446744073709551615u64, 18446744073709551615u64], 1, [99.0f32, 4.0f32])?
+    let b2 = tensor.from_strided([1, 1], [18446744073709551615u64, 1], 1, [99.0f32, 5.0f32])?
+    let c2 = a2.matmul(b2)?
+    assert shape_is(c2, [1, 1])
+    assert c2.values()[0] == 20.0f32
+}
+
 test "elementwise arithmetic and broadcasting" {
     let a = tensor.from_f32([2, 3], [
         1.0f32, 2.0f32, 3.0f32,
@@ -913,6 +1029,74 @@ test "negative: matmul and broadcasting reject incompatible shapes" {
         tensor.Error { message } => message.contains("broadcast-compatible")
     }
     assert bad4
+}
+
+test "regression: addressable byte-size limits reject oversized zero-stride layouts" {
+    // A zero-stride repeat one element past isize::MAX / sizeof(f32) is rejected
+    // before any allocation, even with one element of backing storage.
+    let huge1 = try {
+        let _ = tensor.from_strided([2305843009213693952u64], [0], 0, [1.0f32])?
+        false
+    } catch {
+        tensor.Error { message } => message.contains("addressable")
+    }
+    assert huge1
+
+    let huge2 = try {
+        let _ = tensor.from_strided([4611686018427387904u64], [0], 0, [1.0f32])?
+        false
+    } catch {
+        tensor.Error { message } => message.contains("addressable")
+    }
+    assert huge2
+
+    // Each broadcast operand is valid (2^31 logical elements) and uses one float
+    // of backing storage, but their [2^31, 2^31] output (~2^62 elements) exceeds
+    // the addressable byte range without overflowing u64.
+    let a = tensor.from_strided([2147483648u64, 1], [0, 1], 0, [1.0f32])?
+    let b = tensor.from_strided([1, 2147483648u64], [0, 0], 0, [1.0f32])?
+    assert a.numel() == 2147483648u64
+    assert b.numel() == 2147483648u64
+    let bad_add = try {
+        let _ = a.add(b)?
+        false
+    } catch {
+        tensor.Error { message } => message.contains("addressable")
+    }
+    assert bad_add
+    let bad_sub = try {
+        let _ = a.sub(b)?
+        false
+    } catch {
+        tensor.Error { message } => message.contains("addressable")
+    }
+    assert bad_sub
+
+    // Operands fit the addressable limit ([2, 1] and [1, 2^60]), but the
+    // [2, 2^60] matmul output does not. The check must happen before
+    // materializing either operand.
+    let ma = tensor.from_strided([2, 1], [0, 1], 0, [1.0f32])?
+    let mb = tensor.from_strided([1, 1152921504606846976u64], [0, 0], 0, [1.0f32])?
+    assert ma.numel() == 2u64
+    assert mb.numel() == 1152921504606846976u64
+    let bad_mm = try {
+        let _ = ma.matmul(mb)?
+        false
+    } catch {
+        tensor.Error { message } => message.contains("addressable") && message.contains("matmul")
+    }
+    assert bad_mm
+
+    // u64 multiplication overflow is still reported for extreme broadcast shapes.
+    let wa = tensor.from_strided([4294967296u64, 1], [0, 1], 0, [1.0f32])?
+    let wb = tensor.from_strided([1, 4294967296u64], [0, 0], 0, [1.0f32])?
+    let u64_over = try {
+        let _ = wa.add(wb)?
+        false
+    } catch {
+        tensor.Error { message } => message.contains("overflows u64")
+    }
+    assert u64_over
 }
 
 test "negative: softmax and 16-bit tensor constructors validate input" {
