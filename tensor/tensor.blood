@@ -1,0 +1,659 @@
+// CPU tensor primitives: checked shapes, strided views, FP32 math and 16-bit conversions.
+namespace tensor
+
+/// A tensor operation failed validation.
+pub struct Error {
+    pub message: str,
+}
+
+/// Logical layout over owned FP32 storage. Strides and offset are in elements.
+/// Construction and every derived view are validated before use.
+pub struct Tensor {
+    dims: Vec<u64>,
+    strides: Vec<u64>,
+    offset: u64,
+    storage: Vec<f32>,
+}
+
+@derive(Copy)
+priv enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
+@derive(Copy)
+priv enum MapOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Neg,
+}
+
+priv const U64_MAX: u64 = 18446744073709551615u64
+
+priv fn checked_numel(shape: [u64]) -> u64 fails { Error } {
+    let total = 1u64
+    for d in shape {
+        if d == 0u64 {
+            fail Error { message: "tensor dimensions must be positive" }
+        }
+        if total > U64_MAX / d {
+            fail Error { message: "tensor element count overflows u64" }
+        }
+        total = total * d
+    }
+    total
+}
+
+// Call only after checked_numel accepted this shape.
+priv fn contiguous_strides(shape: [u64]) -> Vec<u64> {
+    let rank = shape.len()
+    let strides: Vec<u64> = []
+    if rank > 0u64 {
+        for _ in 0..rank {
+            strides.push(0u64)
+        }
+        let running = 1u64
+        let i = rank
+        while i > 0u64 {
+            i = i - 1u64
+            strides[i] = running
+            running = running * shape[i]
+        }
+    }
+    strides
+}
+
+priv fn contiguous_tensor(move dims: Vec<u64>, move storage: Vec<f32>) -> Tensor {
+    let strides = contiguous_strides(dims.view_of())
+    Tensor { dims, strides, offset: 0u64, storage }
+}
+
+/// Build a contiguous tensor from a shape and row-major FP32 data.
+/// Dimensions must be positive and their checked product must equal data.len().
+pub fn from_f32(shape: [u64], data: [f32]) -> Tensor fails { Error } {
+    let n = checked_numel(shape)?
+    if n != data.len() {
+        fail Error { message: "tensor shape does not match data length" }
+    }
+    let dims: Vec<u64> = Vec.with_capacity(shape.len())
+    for d in shape {
+        dims.push(d)
+    }
+    let storage: Vec<f32> = Vec.with_capacity(n)
+    for x in data {
+        storage.push(x)
+    }
+    contiguous_tensor(move dims, move storage)
+}
+
+/// Build a tensor over an explicit strided layout. Every reachable element must
+/// lie inside data; shape and strides must have equal rank. Strides may be zero
+/// to repeat an element, but negative strides are not representable.
+pub fn from_strided(shape: [u64], strides: [u64], offset: u64, data: [f32]) -> Tensor fails { Error } {
+    if shape.len() != strides.len() {
+        fail Error { message: "shape and strides must have the same rank" }
+    }
+    checked_numel(shape)?
+    let storage_len = data.len()
+    if offset >= storage_len {
+        fail Error { message: "tensor offset is out of bounds" }
+    }
+    let max_offset = offset
+    for i in 0..shape.len() {
+        let span = shape[i] - 1u64
+        if span > 0u64 && strides[i] > 0u64 {
+            if span > (U64_MAX - max_offset) / strides[i] {
+                fail Error { message: "tensor strided span overflows u64" }
+            }
+            max_offset = max_offset + span * strides[i]
+        }
+        if max_offset >= storage_len {
+            fail Error { message: "tensor strides and offset exceed data bounds" }
+        }
+    }
+    let dims: Vec<u64> = Vec.with_capacity(shape.len())
+    for d in shape {
+        dims.push(d)
+    }
+    let layout_strides: Vec<u64> = Vec.with_capacity(strides.len())
+    for s in strides {
+        layout_strides.push(s)
+    }
+    let storage: Vec<f32> = Vec.with_capacity(data.len())
+    for x in data {
+        storage.push(x)
+    }
+    Tensor { dims, strides: layout_strides, offset, storage }
+}
+
+/// Shape as a borrowed slice.
+pub fn Tensor.shape(t: Tensor) -> [u64] {
+    t.dims.view_of()
+}
+
+/// Number of dimensions.
+pub fn Tensor.rank(t: Tensor) -> u64 {
+    t.dims.len()
+}
+
+/// Logical number of elements.
+pub fn Tensor.numel(t: Tensor) -> u64 {
+    let n = 1u64
+    for d in t.dims {
+        n = n * d
+    }
+    n
+}
+
+/// True when logical row-major order walks storage with step one.
+pub fn Tensor.is_contiguous(t: Tensor) -> bool {
+    let expected = 1u64
+    let i = t.dims.len()
+    while i > 0u64 {
+        i = i - 1u64
+        let dim = t.dims[i]
+        if dim != 1u64 && t.strides[i] != expected {
+            return false
+        }
+        expected = expected * dim
+    }
+    true
+}
+
+/// Copy logical row-major values, materializing any transposed or sliced view.
+pub fn Tensor.values(t: Tensor) -> Vec<f32> {
+    let n = t.numel()
+    let out: Vec<f32> = Vec.with_capacity(n)
+    if t.is_contiguous() {
+        let base = t.offset
+        for i in 0..n {
+            out.push(t.storage[base + i])
+        }
+        return out
+    }
+    let rank = t.dims.len()
+    let coords: Vec<u64> = []
+    for _ in 0..rank {
+        coords.push(0u64)
+    }
+    for _ in 0..n {
+        let idx = t.offset
+        for d in 0..rank {
+            idx = idx + coords[d] * t.strides[d]
+        }
+        out.push(t.storage[idx])
+        let d = rank
+        while d > 0u64 {
+            d = d - 1u64
+            coords[d] = coords[d] + 1u64
+            if coords[d] < t.dims[d] {
+                break
+            }
+            coords[d] = 0u64
+        }
+    }
+    out
+}
+
+/// Copy into a fresh contiguous tensor.
+pub fn Tensor.contiguous(t: Tensor) -> Tensor {
+    let data = t.values()
+    contiguous_tensor(move t.dims.clone(), move data)
+}
+
+/// Swap two dimensions and their strides. The result is a layout view sharing
+/// no memory with the receiver; storage is copied to keep ownership simple.
+pub fn Tensor.transpose(t: Tensor, dim0: u64, dim1: u64) -> Tensor fails { Error } {
+    let rank = t.dims.len()
+    if dim0 >= rank || dim1 >= rank {
+        fail Error { message: "transpose dimensions are out of range" }
+    }
+    let dims = t.dims.clone()
+    let strides = t.strides.clone()
+    let tmp_dim = dims[dim0]
+    dims[dim0] = dims[dim1]
+    dims[dim1] = tmp_dim
+    let tmp_stride = strides[dim0]
+    strides[dim0] = strides[dim1]
+    strides[dim1] = tmp_stride
+    Tensor { dims, strides, offset: t.offset, storage: t.storage.clone() }
+}
+
+/// Transpose a 2-D tensor.
+pub fn Tensor.t(t: Tensor) -> Tensor fails { Error } {
+    if t.dims.len() != 2u64 {
+        fail Error { message: "t() requires a 2-D tensor" }
+    }
+    t.transpose(0u64, 1u64)?
+}
+
+/// Select [start, end) along one dimension as a strided view. Empty slices are
+/// rejected because every tensor dimension must be positive.
+pub fn Tensor.slice(t: Tensor, dim: u64, start: u64, end: u64) -> Tensor fails { Error } {
+    let rank = t.dims.len()
+    if dim >= rank {
+        fail Error { message: "slice dimension is out of range" }
+    }
+    let size = t.dims[dim]
+    if start > end || end > size {
+        fail Error { message: "slice bounds must satisfy start <= end <= dimension size" }
+    }
+    if start == end {
+        fail Error { message: "slice must not be empty" }
+    }
+    let dims = t.dims.clone()
+    let strides = t.strides.clone()
+    dims[dim] = end - start
+    let offset = t.offset + start * strides[dim]
+    Tensor { dims, strides, offset, storage: t.storage.clone() }
+}
+
+/// Change shape while preserving logical row-major values. Non-contiguous
+/// inputs are materialized before reshaping, so the result is always contiguous.
+pub fn Tensor.reshape(t: Tensor, shape: [u64]) -> Tensor fails { Error } {
+    let n = checked_numel(shape)?
+    if n != t.numel() {
+        fail Error { message: "reshape must preserve the element count" }
+    }
+    let dims: Vec<u64> = Vec.with_capacity(shape.len())
+    for d in shape {
+        dims.push(d)
+    }
+    let data = t.values()
+    contiguous_tensor(dims, data)
+}
+
+priv fn binary_value(x: f32, y: f32, op: BinOp) -> f32 {
+    match op {
+        .Add => x + y,
+        .Sub => x - y,
+        .Mul => x * y,
+        .Div => x / y,
+    }
+}
+
+priv fn map_value(x: f32, value: f32, op: MapOp) -> f32 {
+    match op {
+        .Add => x + value,
+        .Sub => x - value,
+        .Mul => x * value,
+        .Div => x / value,
+        .Neg => -x,
+    }
+}
+
+priv fn broadcast_shape(a: [u64], b: [u64]) -> Vec<u64> fails { Error } {
+    let ar = a.len()
+    let br = b.len()
+    let rank = if ar > br { ar } else { br }
+    let a_start = rank - ar
+    let b_start = rank - br
+    let out: Vec<u64> = Vec.with_capacity(rank)
+    for i in 0..rank {
+        let ad = if i < a_start { 1u64 } else { a[i - a_start] }
+        let bd = if i < b_start { 1u64 } else { b[i - b_start] }
+        if ad == bd {
+            out.push(ad)
+        } else if ad == 1u64 {
+            out.push(bd)
+        } else if bd == 1u64 {
+            out.push(ad)
+        } else {
+            fail Error { message: "tensor shapes are not broadcast-compatible" }
+        }
+    }
+    out
+}
+
+priv fn broadcast_strides(shape: [u64], strides: [u64], out_shape: [u64]) -> Vec<u64> {
+    let rank = out_shape.len()
+    let start = rank - shape.len()
+    let out: Vec<u64> = Vec.with_capacity(rank)
+    for i in 0..rank {
+        if i < start {
+            out.push(0u64)
+        } else {
+            let d = i - start
+            if shape[d] == 1u64 && out_shape[i] != 1u64 {
+                out.push(0u64)
+            } else {
+                out.push(strides[d])
+            }
+        }
+    }
+    out
+}
+
+priv fn binary_tensor(t: Tensor, other: Tensor, op: BinOp) -> Tensor fails { Error } {
+    let out_dims = broadcast_shape(t.dims.view_of(), other.dims.view_of())?
+    let n = checked_numel(out_dims.view_of())?
+    let out_storage: Vec<f32> = Vec.with_capacity(n)
+    let same = t.dims.len() == other.dims.len()
+    if same {
+        for i in 0..t.dims.len() {
+            if t.dims[i] != other.dims[i] {
+                same = false
+            }
+        }
+    }
+    if same && t.is_contiguous() && other.is_contiguous() {
+        for i in 0..n {
+            let x = t.storage[t.offset + i]
+            let y = other.storage[other.offset + i]
+            out_storage.push(binary_value(x, y, op))
+        }
+    } else {
+        let sa = broadcast_strides(t.dims.view_of(), t.strides.view_of(), out_dims.view_of())
+        let sb = broadcast_strides(other.dims.view_of(), other.strides.view_of(), out_dims.view_of())
+        let rank = out_dims.len()
+        let coords: Vec<u64> = []
+        for _ in 0..rank {
+            coords.push(0u64)
+        }
+        for _ in 0..n {
+            let ia = t.offset
+            let ib = other.offset
+            for d in 0..rank {
+                ia = ia + coords[d] * sa[d]
+                ib = ib + coords[d] * sb[d]
+            }
+            out_storage.push(binary_value(t.storage[ia], other.storage[ib], op))
+            let d = rank
+            while d > 0u64 {
+                d = d - 1u64
+                coords[d] = coords[d] + 1u64
+                if coords[d] < out_dims[d] {
+                    break
+                }
+                coords[d] = 0u64
+            }
+        }
+    }
+    let strides = contiguous_strides(out_dims.view_of())
+    Tensor { dims: out_dims, strides, offset: 0u64, storage: out_storage }
+}
+
+/// Elementwise sum with NumPy-style trailing-dimension broadcasting.
+pub fn Tensor.add(t: Tensor, other: Tensor) -> Tensor fails { Error } {
+    binary_tensor(t, other, .Add)?
+}
+
+/// Elementwise difference with broadcasting.
+pub fn Tensor.sub(t: Tensor, other: Tensor) -> Tensor fails { Error } {
+    binary_tensor(t, other, .Sub)?
+}
+
+/// Elementwise product with broadcasting.
+pub fn Tensor.mul(t: Tensor, other: Tensor) -> Tensor fails { Error } {
+    binary_tensor(t, other, .Mul)?
+}
+
+/// Elementwise quotient with broadcasting. Follows IEEE 754 for division by zero.
+pub fn Tensor.div(t: Tensor, other: Tensor) -> Tensor fails { Error } {
+    binary_tensor(t, other, .Div)?
+}
+
+priv fn scalar_tensor(t: Tensor, value: f32, op: MapOp) -> Tensor {
+    let xs = t.values()
+    for elem in mut xs {
+        elem = map_value(elem, value, op)
+    }
+    contiguous_tensor(move t.dims.clone(), move xs)
+}
+
+pub fn Tensor.add_scalar(t: Tensor, value: f32) -> Tensor {
+    scalar_tensor(t, value, .Add)
+}
+
+pub fn Tensor.sub_scalar(t: Tensor, value: f32) -> Tensor {
+    scalar_tensor(t, value, .Sub)
+}
+
+pub fn Tensor.mul_scalar(t: Tensor, value: f32) -> Tensor {
+    scalar_tensor(t, value, .Mul)
+}
+
+pub fn Tensor.div_scalar(t: Tensor, value: f32) -> Tensor {
+    scalar_tensor(t, value, .Div)
+}
+
+pub fn Tensor.neg(t: Tensor) -> Tensor {
+    scalar_tensor(t, 0.0f32, .Neg)
+}
+
+/// Numerically stable softmax over the last axis. Subtracts the axis maximum
+/// before exponentiating; every row of the result sums to one for finite inputs.
+pub fn Tensor.softmax(t: Tensor) -> Tensor fails { Error } {
+    let rank = t.dims.len()
+    if rank == 0u64 {
+        fail Error { message: "softmax requires at least one dimension" }
+    }
+    let last = t.dims[rank - 1u64]
+    let xs = t.values()
+    let rows = xs.len() / last
+    let out: Vec<f32> = Vec.with_capacity(xs.len())
+    for row in 0..rows {
+        let base = row * last
+        let max = xs[base]
+        for j in 1..last {
+            let v = xs[base + j]
+            if v > max {
+                max = v
+            }
+        }
+        let sum = 0.0f32
+        for j in 0..last {
+            let e = std.f32.exp(xs[base + j] - max)
+            out.push(e)
+            sum = sum + e
+        }
+        for j in 0..last {
+            out[base + j] = out[base + j] / sum
+        }
+    }
+    contiguous_tensor(move t.dims.clone(), move out)
+}
+
+/// FP32 matrix product of two 2-D tensors: [m, k] * [k, n] -> [m, n].
+/// Inputs may be transposed or sliced views; they are read in logical order.
+pub fn Tensor.matmul(t: Tensor, other: Tensor) -> Tensor fails { Error } {
+    if t.dims.len() != 2u64 || other.dims.len() != 2u64 {
+        fail Error { message: "matmul requires two 2-D tensors" }
+    }
+    let m = t.dims[0]
+    let k = t.dims[1]
+    let k2 = other.dims[0]
+    let n = other.dims[1]
+    if k != k2 {
+        fail Error { message: "matmul inner dimensions do not match" }
+    }
+    if m > U64_MAX / n {
+        fail Error { message: "matmul output size overflows u64" }
+    }
+    let a = t.values()
+    let b = other.values()
+    // Transpose B so every dot product reads two contiguous rows.
+    let bt: Vec<f32> = Vec.with_capacity(n * k)
+    for j in 0..n {
+        for p in 0..k {
+            bt.push(b[p * n + j])
+        }
+    }
+    let out: Vec<f32> = Vec.with_capacity(m * n)
+    for i in 0..m {
+        let arow = i * k
+        for j in 0..n {
+            let brow = j * k
+            let acc = 0.0f32
+            for p in 0..k {
+                acc = acc + a[arow + p] * bt[brow + p]
+            }
+            out.push(acc)
+        }
+    }
+    let dims: Vec<u64> = []
+    dims.push(m)
+    dims.push(n)
+    contiguous_tensor(move dims, move out)
+}
+
+/// Round shift right with ties to even. shift must be in 1..=24.
+priv fn rshift_round_even(sig: u32, shift: u32) -> u32 {
+    if shift == 0u32 {
+        return sig
+    }
+    let q = sig >> shift
+    let half = 1u32 << (shift - 1u32)
+    let mask = (1u32 << shift) - 1u32
+    let rem = sig & mask
+    if rem > half || (rem == half && (q & 1u32) == 1u32) {
+        q + 1u32
+    } else {
+        q
+    }
+}
+
+/// Convert an FP32 value to IEEE 754 binary16 bits using round-to-nearest,
+/// ties-to-even. Overflow becomes signed infinity; NaN stays a quiet NaN.
+pub fn f32_to_f16(x: f32) -> u16 {
+    let bits = std.f32.to_bits(x)
+    let sign = (bits >> 16) & 0x8000u32
+    let exp = (bits >> 23) & 0xFFu32
+    let mant = bits & 0x7FFFFFu32
+    if exp == 0xFFu32 {
+        if mant == 0u32 {
+            return (sign | 0x7C00u32).to_u16()
+        }
+        return (sign | 0x7E00u32 | (mant >> 13)).to_u16()
+    }
+    if exp == 0u32 {
+        // FP32 zero and subnormals are far below half's smallest subnormal.
+        return sign.to_u16()
+    }
+    let half_exp = exp.to_i32() - 112i32
+    if half_exp >= 31i32 {
+        return (sign | 0x7C00u32).to_u16()
+    }
+    if half_exp <= 0i32 {
+        let shift = (14i32 - half_exp).to_u32()
+        if shift > 24u32 {
+            return sign.to_u16()
+        }
+        let sig = mant | 0x800000u32
+        let q = rshift_round_even(sig, shift)
+        return (sign | q).to_u16()
+    }
+    let rounded = rshift_round_even(mant, 13u32)
+    let he = half_exp.to_u32() + (rounded >> 10)
+    if he >= 31u32 {
+        return (sign | 0x7C00u32).to_u16()
+    }
+    (sign | (he << 10) | (rounded & 0x3FFu32)).to_u16()
+}
+
+/// Convert IEEE 754 binary16 bits to FP32, preserving signed zero, infinities
+/// and NaNs.
+pub fn f16_to_f32(bits: u16) -> f32 {
+    let sign = (bits & 0x8000u16).to_u32() << 16
+    let exp = ((bits >> 10) & 0x1Fu16).to_u32()
+    let mant = (bits & 0x3FFu16).to_u32()
+    if exp == 0u32 {
+        if mant == 0u32 {
+            return std.f32.from_bits(sign)
+        }
+        let k = 0u32
+        for i in 0..10u32 {
+            if ((mant >> i) & 1u32) == 1u32 {
+                k = i
+            }
+        }
+        let e = 103u32 + k
+        let m = (mant << (23u32 - k)) & 0x7FFFFFu32
+        return std.f32.from_bits(sign | (e << 23) | m)
+    }
+    if exp == 31u32 {
+        if mant == 0u32 {
+            return std.f32.from_bits(sign | 0x7F800000u32)
+        }
+        return std.f32.from_bits(sign | 0x7FC00000u32 | (mant << 13))
+    }
+    let e = exp + 112u32
+    std.f32.from_bits(sign | (e << 23) | (mant << 13))
+}
+
+/// Convert FP32 to bfloat16 bits with round-to-nearest, ties-to-even.
+/// Overflow becomes signed infinity; NaN stays a quiet NaN.
+pub fn f32_to_bf16(x: f32) -> u16 {
+    let bits = std.f32.to_bits(x)
+    let exp = (bits >> 23) & 0xFFu32
+    let mant = bits & 0x7FFFFFu32
+    if exp == 0xFFu32 && mant != 0u32 {
+        return ((bits >> 16) | 0x0040u32).to_u16()
+    }
+    let lsb = (bits >> 16) & 1u32
+    let rounded = bits + 0x7FFFu32 + lsb
+    (rounded >> 16).to_u16()
+}
+
+/// Convert bfloat16 bits to FP32. Every bfloat16 bit pattern is exact in FP32.
+pub fn bf16_to_f32(bits: u16) -> f32 {
+    std.f32.from_bits(bits.to_u32() << 16)
+}
+
+/// Convert logical row-major values to FP16 bits.
+pub fn Tensor.to_f16(t: Tensor) -> Vec<u16> {
+    let xs = t.values()
+    let out: Vec<u16> = Vec.with_capacity(xs.len())
+    for x in xs {
+        out.push(f32_to_f16(x))
+    }
+    out
+}
+
+/// Convert logical row-major values to BF16 bits.
+pub fn Tensor.to_bf16(t: Tensor) -> Vec<u16> {
+    let xs = t.values()
+    let out: Vec<u16> = Vec.with_capacity(xs.len())
+    for x in xs {
+        out.push(f32_to_bf16(x))
+    }
+    out
+}
+
+/// Build an FP32 tensor from FP16 bits in row-major order.
+pub fn from_f16(shape: [u64], bits: [u16]) -> Tensor fails { Error } {
+    let n = checked_numel(shape)?
+    if n != bits.len() {
+        fail Error { message: "tensor shape does not match f16 data length" }
+    }
+    let storage: Vec<f32> = Vec.with_capacity(n)
+    for b in bits {
+        storage.push(f16_to_f32(b))
+    }
+    let dims: Vec<u64> = Vec.with_capacity(shape.len())
+    for d in shape {
+        dims.push(d)
+    }
+    contiguous_tensor(move dims, move storage)
+}
+
+/// Build an FP32 tensor from BF16 bits in row-major order.
+pub fn from_bf16(shape: [u64], bits: [u16]) -> Tensor fails { Error } {
+    let n = checked_numel(shape)?
+    if n != bits.len() {
+        fail Error { message: "tensor shape does not match bf16 data length" }
+    }
+    let storage: Vec<f32> = Vec.with_capacity(n)
+    for b in bits {
+        storage.push(bf16_to_f32(b))
+    }
+    let dims: Vec<u64> = Vec.with_capacity(shape.len())
+    for d in shape {
+        dims.push(d)
+    }
+    contiguous_tensor(move dims, move storage)
+}
